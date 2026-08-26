@@ -1,0 +1,114 @@
+# KubeAutopsy · Camada 1 — subset REAL do eShopOnContainers
+#
+# Substitui o simulador busybox por uma morte de verdade: a imagem oficial
+# eshop/basket.api (arquivada, mas viva no Docker Hub) com limite de memória
+# apertado. O runtime .NET Core sozinho ultrapassa ~110Mi no boot/aquecimento,
+# produzindo um OOMKilled genuíno de um serviço Microsoft genuíno.
+#
+# Dependências reais incluídas: Redis (estado do carrinho) e RabbitMQ (event bus).
+# Identity.API NÃO está incluída — o basket sobe sem ela; apenas o health check
+# de identidade reclama, o que é ruído aceitável para o laboratório.
+#
+# NOTA DE VERIFICAÇÃO (regra da casa): os nomes das env vars vêm do
+# docker-compose.override.yml do eShopOnContainers 3.1 de memória — sem busca
+# disponível para reconfirmar. Se algum estiver errado, o sintoma será
+# CrashLoopBackOff com a causa nos logs (kubectl -n eshop logs deploy/basket-api-real)
+# — que o espião também autopsia. No KubeAutopsy, até o erro de config é caso clínico.
+#
+# Imagem é linux/amd64: roda no seu Pop!_OS e no runner do Actions;
+# NÃO roda em ARM (VPS Ampere) sem emulação.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: basketdata
+  namespace: eshop
+  labels: {app: basketdata, tier: infra}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: basketdata}}
+  template:
+    metadata:
+      labels: {app: basketdata, tier: infra}
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          ports: [{containerPort: 6379}]
+          resources:
+            requests: {memory: "32Mi", cpu: "50m"}
+            limits: {memory: "128Mi", cpu: "200m"}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: basketdata, namespace: eshop}
+spec:
+  selector: {app: basketdata}
+  ports: [{port: 6379, targetPort: 6379}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rabbitmq
+  namespace: eshop
+  labels: {app: rabbitmq, tier: infra}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: rabbitmq}}
+  template:
+    metadata:
+      labels: {app: rabbitmq, tier: infra}
+    spec:
+      containers:
+        - name: rabbitmq
+          image: rabbitmq:3-alpine
+          ports: [{containerPort: 5672}]
+          resources:
+            requests: {memory: "128Mi", cpu: "100m"}
+            limits: {memory: "384Mi", cpu: "300m"}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rabbitmq, namespace: eshop}
+spec:
+  selector: {app: rabbitmq}
+  ports: [{port: 5672, targetPort: 5672}]
+---
+# A VÍTIMA REAL. O limite de 110Mi é o instrumento do caos: o basket.api
+# (.NET Core 3.1) precisa de mais do que isso em regime normal.
+# Se sobreviver na sua máquina, aperte para 96Mi; se morrer com exit != 137
+# (ex.: 139/134, runtime abortando antes do OOM do cgroup), afrouxe para 128Mi.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: basket-api-real
+  namespace: eshop
+  labels: {app: basket-api-real, tier: backend}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: basket-api-real}}
+  template:
+    metadata:
+      labels: {app: basket-api-real, tier: backend}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: basket-api
+          image: eshop/basket.api:linux-latest
+          imagePullPolicy: IfNotPresent
+          ports: [{containerPort: 80}]
+          env:
+            - {name: ASPNETCORE_ENVIRONMENT, value: "Development"}
+            - {name: ASPNETCORE_URLS, value: "http://0.0.0.0:80"}
+            - {name: ConnectionString, value: "basketdata"}
+            - {name: EventBusConnection, value: "rabbitmq"}
+            - {name: EventBusUserName, value: "guest"}
+            - {name: EventBusPassword, value: "guest"}
+            - {name: AzureServiceBusEnabled, value: "False"}
+            - {name: identityUrl, value: "http://identity-api"}
+            - {name: IdentityUrlExternal, value: "http://localhost:5105"}
+            - {name: OrchestratorType, value: "K8S"}
+            - {name: PATH_BASE, value: "/basket-api"}
+          resources:
+            requests: {memory: "64Mi", cpu: "100m"}
+            limits: {memory: "110Mi", cpu: "500m"}

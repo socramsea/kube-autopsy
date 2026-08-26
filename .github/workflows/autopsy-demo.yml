@@ -1,0 +1,91 @@
+name: Autópsia ao vivo (Kind + OOMKilled)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  autopsy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Instalar kubectl
+        run: |
+          set -euo pipefail
+          STABLE=$(curl -fsSL https://dl.k8s.io/release/stable.txt)
+          curl -fsSLO "https://dl.k8s.io/release/${STABLE}/bin/linux/amd64/kubectl"
+          file kubectl | grep -q ELF
+          sudo install -m 0755 kubectl /usr/local/bin/kubectl
+
+      - name: Instalar Kind
+        run: |
+          set -euo pipefail
+          curl -fsSLo kind "https://kind.sigs.k8s.io/dl/v0.32.0/kind-linux-amd64"
+          file kind | grep -q ELF
+          sudo install -m 0755 kind /usr/local/bin/kind
+
+      - name: Subir cluster
+        run: |
+          kind create cluster --name kubeautopsy-ci --wait 120s
+          kubectl create namespace eshop
+          kubectl get nodes
+
+      - name: Configurar Python e dependências
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          pip install requests kubernetes
+
+      # O espião entra de vigília ANTES do caos: é assim que ele opera no mundo
+      # real (watch de eventos), e garante que a morte seja capturada ao vivo.
+      # Cérebro heurístico: sem Ollama no runner — e cada run prova em público
+      # que o fallback determinístico entrega laudo sozinho.
+      - name: Iniciar a vigília (espiao.py em background)
+        run: |
+          mkdir -p laudos
+          nohup python espiao.py -n eshop \
+            --cerebro heuristico \
+            --laudos-max 1 \
+            --saida-json laudos/ \
+            --cooldown 30 \
+            --sem-cor \
+            > laudos/vigilia.log 2>&1 &
+          echo $! > espiao.pid
+          sleep 5
+          grep -q "vigília iniciada" laudos/vigilia.log || { cat laudos/vigilia.log; exit 1; }
+
+      - name: Injetar caos (OOMKilled)
+        run: kubectl apply -f chaos/oom-victim.yaml
+
+      - name: Aguardar o laudo
+        run: |
+          set -euo pipefail
+          PID=$(cat espiao.pid)
+          for i in $(seq 1 60); do
+            if ! kill -0 "$PID" 2>/dev/null; then
+              echo "Espião encerrou (laudo emitido)."
+              break
+            fi
+            sleep 4
+          done
+          kill "$PID" 2>/dev/null || true
+          echo "=== Vigília completa ==="
+          cat laudos/vigilia.log
+          ls laudos/laudo-*.json >/dev/null || { echo "Nenhum laudo JSON gerado"; exit 1; }
+          echo "=== Laudo ==="
+          cat laudos/laudo-*.json
+
+      - name: Publicar laudo
+        uses: actions/upload-artifact@v4
+        with:
+          name: laudo-autopsia
+          path: laudos/
+          if-no-files-found: error

@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: oom-victim
+  namespace: eshop
+  labels:
+    app: oom-victim
+    scenario: chaos-oom
+spec:
+  restartPolicy: Never
+  containers:
+    - name: memory-eater
+      image: python:3.12-alpine
+      # Aloca blocos de 10 MiB até o kernel matar o processo (exit 137).
+      # Com limite de 128Mi, o óbito ocorre em segundos.
+      command:
+        - python
+        - -c
+        - |
+          data = []
+          while True:
+              data.append(bytearray(10 * 1024 * 1024))
+      resources:
+        requests:
+          memory: "64Mi"
+          cpu: "50m"
+        limits:
+          memory: "128Mi"
+          cpu: "200m"

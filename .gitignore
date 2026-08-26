@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+laudos/
+arquivo-de-casos.json
+.venv/
+.ipynb_checkpoints/
+nohup.out
